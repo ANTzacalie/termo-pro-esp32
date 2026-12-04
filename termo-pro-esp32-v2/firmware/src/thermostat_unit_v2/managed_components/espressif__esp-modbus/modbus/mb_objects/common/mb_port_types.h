@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2021-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2021-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -13,7 +13,7 @@
 #endif
 
 // Workaround for atomics incompatibility issue under CPP.
-#if defined(__cplusplus) && (ESP_IDF_VERSION <= ESP_IDF_VERSION_VAL(5, 0, 0))
+#if defined(__cplusplus)
 #include <atomic>
 #define _Atomic(T) std::atomic<T>
 #define atomic_int int
@@ -37,11 +37,15 @@ typedef enum mb_comm_mode_enum mb_mode_type_t;
 
 #if (CONFIG_FMB_COMM_MODE_ASCII_EN || CONFIG_FMB_COMM_MODE_RTU_EN)
 
+#include <stddef.h>
 #include "driver/uart.h"
 
 struct port_serial_opts_s {
     mb_mode_type_t mode;            /*!< Modbus communication mode */
-    uart_port_t port;               /*!< Modbus communication port (UART) number */
+    union {
+        uart_port_t port;           /*!< UART driver port index (user API) */
+        uint32_t ser_port_align;    /*!< Overlay for union with TCP/common \c port field */
+    };
     uint8_t uid;                    /*!< Modbus slave address field (dummy for master) */
     uint32_t response_tout_ms;      /*!< Modbus slave response timeout */
     uint64_t test_tout_us;          /*!< Modbus test timeout (reserved) */
@@ -55,6 +59,25 @@ typedef struct port_serial_opts_s mb_serial_opts_t;
 
 #endif
 
+typedef enum mb_commands_enum {
+    MB_FUNC_NONE                        = (  0 ),
+    MB_FUNC_READ_COILS                  = (  1 ),
+    MB_FUNC_READ_DISCRETE_INPUTS        = (  2 ),
+    MB_FUNC_WRITE_SINGLE_COIL           = (  5 ),
+    MB_FUNC_WRITE_MULTIPLE_COILS        = ( 15 ),
+    MB_FUNC_READ_HOLDING_REGISTER       = (  3 ),
+    MB_FUNC_READ_INPUT_REGISTER         = (  4 ),
+    MB_FUNC_WRITE_REGISTER              = (  6 ),
+    MB_FUNC_WRITE_MULTIPLE_REGISTERS    = ( 16 ),
+    MB_FUNC_READWRITE_MULTIPLE_REGISTERS = ( 23 ),
+    MB_FUNC_DIAG_READ_EXCEPTION         = (  7 ),
+    MB_FUNC_DIAG_DIAGNOSTIC             = (  8 ),
+    MB_FUNC_DIAG_GET_COM_EVENT_CNT      = ( 11 ),
+    MB_FUNC_DIAG_GET_COM_EVENT_LOG      = ( 12 ),
+    MB_FUNC_OTHER_REPORT_SLAVEID        = ( 17 ),
+    MB_FUNC_ERROR                       = ( 0x80 )
+} mb_commands_t;
+
 typedef enum addr_type_enum {
     MB_NOIP = 0,
     MB_IPV4 = 1,                    /*!< TCP IPV4 addressing */
@@ -63,7 +86,7 @@ typedef enum addr_type_enum {
 
 struct port_common_opts_s {
     mb_mode_type_t mode;            /*!< Modbus communication mode */
-    uint16_t port;                  /*!< Modbus communication port (UART) number */
+    uint32_t port;                  /*!< Modbus port number (TCP) or UART index (serial) */
     uint8_t uid;                    /*!< Modbus slave address field (dummy for master) */
     uint32_t response_tout_ms;      /*!< Modbus slave response timeout */
     uint64_t test_tout_us;          /*!< Modbus test timeout (reserved) */
@@ -71,7 +94,10 @@ struct port_common_opts_s {
 
 struct port_tcp_opts_s {
     mb_mode_type_t mode;            /*!< Modbus communication mode */
-    uint16_t port;                  /*!< Modbus communication port (UART) number */
+    struct {
+        uint16_t port;              /*!< Modbus port number (TCP) */
+        uint16_t tcp_port_align;    /*!< Overlay for union with SERIAL/common \c port field */
+    };
     uint8_t uid;                    /*!< Modbus slave address field (dummy for master) */
     uint32_t response_tout_ms;      /*!< Modbus slave response timeout */
     uint64_t test_tout_us;          /*!< Modbus test timeout (reserved) */
@@ -83,6 +109,18 @@ struct port_tcp_opts_s {
 } __attribute__((__packed__));
 
 typedef struct port_tcp_opts_s mb_tcp_opts_t;
+
+#if (CONFIG_FMB_COMM_MODE_ASCII_EN || CONFIG_FMB_COMM_MODE_RTU_EN)
+_Static_assert(sizeof(uart_port_t) == sizeof(uint32_t),
+               "uart_port_t must match uint32_t width of common/tcp port for mb_communication_info_t union");
+_Static_assert(offsetof(struct port_serial_opts_s, response_tout_ms) == offsetof(struct port_common_opts_s, response_tout_ms),
+               "serial/common Modbus opts: response_tout_ms offset must match (mb_communication_info_t union)");
+#endif
+
+#if (CONFIG_FMB_COMM_MODE_TCP_EN) && (CONFIG_FMB_COMM_MODE_ASCII_EN || CONFIG_FMB_COMM_MODE_RTU_EN)
+_Static_assert(offsetof(struct port_serial_opts_s, response_tout_ms) == offsetof(struct port_tcp_opts_s, response_tout_ms),
+               "serial/tcp Modbus opts: response_tout_ms offset must match (mb_communication_info_t union)");
+#endif
 
 // The common object descriptor structure (common for mb, transport, port objects)
 struct obj_descr_s {

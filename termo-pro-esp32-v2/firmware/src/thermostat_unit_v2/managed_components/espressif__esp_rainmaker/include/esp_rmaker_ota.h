@@ -70,11 +70,16 @@ typedef void *esp_rmaker_ota_handle_t;
 typedef struct {
     /** The OTA URL received from ESP RainMaker Cloud */
     char *url;
+    /** The Stream ID received from ESP RainMaker Cloud. This will be used only in MQTT based OTA*/
+    char *stream_id;
     /** Size of the OTA File. Can be 0 if the file size isn't received from
      * the ESP RainMaker Cloud */
     int filesize;
     /** The firmware version of the OTA image **/
     char *fw_version;
+    /** The MD5 of the OTA File. Can be NULL if the MD5 isn't received from
+     * the ESP RainMaker Cloud */
+    char *file_md5;
     /** The OTA Job ID received from cloud **/
     char *ota_job_id;
     /** The server certificate passed in esp_rmaker_enable_ota() */
@@ -90,6 +95,12 @@ typedef struct {
  * This function will be invoked by the ESP RainMaker core whenever an OTA is available.
  * The esp_rmaker_report_ota_status() API should be used to indicate the progress and
  * success/fail status.
+ *
+ * If the OTA is performed via the RainMaker OTA workflow (default callback, or a custom
+ * callback that calls esp_rmaker_ota_default_cb()), the core keeps the OTA marked as in
+ * progress after a successful upgrade and rejects any further OTA request until the device
+ * reboots, so that the freshly written partition is not overwritten. A custom callback that
+ * writes an ESP image on its own does not get this protection.
  *
  * @param[in] handle An OTA handle assigned by the ESP RainMaker Core
  * @param[in] ota_data The data to be used for the OTA
@@ -177,6 +188,32 @@ typedef struct {
     void *priv;
 } esp_rmaker_ota_config_t;
 
+/** HTTPS OTA Callback
+ *
+ * This callback forces the use of HTTPS protocol for OTA updates.
+ * Use this in your ota_config.ota_cb to always use HTTPS.
+ *
+ * @param[in] handle An OTA handle assigned by the ESP RainMaker Core
+ * @param[in] ota_data The data to be used for the OTA
+ *
+ * @return ESP_OK if the OTA was successful
+ * @return ESP_FAIL if the OTA failed
+ */
+esp_err_t esp_rmaker_ota_https_cb(esp_rmaker_ota_handle_t handle, esp_rmaker_ota_data_t *ota_data);
+
+/** MQTT OTA Callback
+ *
+ * This callback forces the use of MQTT protocol for OTA updates.
+ * Use this in your ota_config.ota_cb to always use MQTT.
+ *
+ * @param[in] handle An OTA handle assigned by the ESP RainMaker Core
+ * @param[in] ota_data The data to be used for the OTA
+ *
+ * @return ESP_OK if the OTA was successful
+ * @return ESP_FAIL if the OTA failed
+ */
+esp_err_t esp_rmaker_ota_mqtt_cb(esp_rmaker_ota_handle_t handle, esp_rmaker_ota_data_t *ota_data);
+
 /** Enable OTA
  *
  * Calling this API enables OTA as per the ESP RainMaker specification.
@@ -263,10 +300,30 @@ esp_err_t esp_rmaker_ota_mark_valid(void);
  * at any point of time before RainMaker core's internal logic and the application's logic mark the OTA
  * as valid.
  *
+ * @note With CONFIG_ESP_RMAKER_OTA_ROLLBACK_REPORT_FAILED_EARLY, a rollback requested via this API is
+ * reported as 'rejected'.
+ *
  * @return ESP_OK on success
  * @return error on failure
  */
 esp_err_t esp_rmaker_ota_mark_invalid(void);
+
+/** Store the information to report 'failed' if the new firmware is rolled back before validation
+ *
+ * Needs CONFIG_ESP_RMAKER_OTA_ROLLBACK_REPORT_FAILED_EARLY. On the first boot after an OTA, this
+ * stores the OTA job ID such that if the device resets or crashes before the firmware is validated,
+ * the firmware that is rolled back to reports 'failed' instead of 'rejected', and the OTA job
+ * stays open. This is undone when the firmware is marked valid or invalid.
+ *
+ * This is called internally by esp_rmaker_ota_enable(). The application can call it earlier,
+ * right after nvs_flash_init(), to reduce the time window in which a reset is reported as 'rejected'.
+ * It does nothing if this is not the first boot after an OTA, or if it has already been called.
+ *
+ * @return ESP_OK on success (or if there is nothing to do)
+ * @return ESP_ERR_NOT_SUPPORTED if CONFIG_ESP_RMAKER_OTA_ROLLBACK_REPORT_FAILED_EARLY is not enabled
+ * @return error on failure
+ */
+esp_err_t esp_rmaker_ota_arm_rollback_report(void);
 #ifdef __cplusplus
 }
 #endif

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2018-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2018-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -7,6 +7,7 @@
 #include "freertos/portmacro.h"
 #include "freertos/queue.h"
 
+#include "esp_modbus_common.h"
 #include "port_adapter.h"
 #include "mb_common.h"
 #include "mbc_slave.h"
@@ -20,6 +21,10 @@
 
 #ifdef CONFIG_HEAP_TRACING
 #include "esp_heap_trace.h"
+#endif
+
+#if CONFIG_MB_CONSOLE_HELPER_ENABLED
+#include "mb_console.h"
 #endif
 
 #define TEST_TASK_CYCLE_COUNTER     (CONFIG_MB_TEST_COMM_CYCLE_COUNTER)
@@ -44,7 +49,7 @@
 #define TEST_NOTIFY_DONE_TOUT       (200 / portTICK_PERIOD_MS)
 
 #define TAG "TEST_COMMON"
-#define MSG_DESTROY "Destroy instances\n\0"
+#define MSG_DESTROY "mb stop instances\n\0"
 
 typedef enum {
     RT_HOLDING_RD,
@@ -135,6 +140,28 @@ void test_task_add_entry(TaskHandle_t task_handle, void *inst)
     xSemaphoreTake(new_entry->task_sema_handle, 1);
 }
 
+/* Find master or slave object based on <is_master> parameter in the task list */
+static void *test_task_find_object(bool is_master)
+{
+    task_entry_t *it, *pfound = NULL;
+    if (LIST_EMPTY(&s_task_list)) {
+        return NULL;
+    }
+
+    portENTER_CRITICAL(&s_list_spinlock);
+    LIST_FOREACH(it, &s_task_list, entries) {
+        if (it) {
+            mb_controller_common_t *pobj = (mb_controller_common_t *)it->inst_handle;
+            if (pobj && pobj->mb_base->descr.is_master == is_master) {
+                pfound = (void *)pobj;
+                break;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&s_list_spinlock);
+    return pfound;
+}
+
 static task_entry_t *test_task_find_entry(TaskHandle_t task_handle)
 {
     TEST_ASSERT_NOT_NULL(task_handle);
@@ -171,8 +198,15 @@ void  test_common_task_notify_stop_all()
 
 bool test_common_wait_check_destroy_message(char *message, uint32_t timeout_ms)
 {
+    bool result = false;
     /* Read line from console, non-blocking function, timeout in ms */
-
+#if CONFIG_MB_CONSOLE_HELPER_ENABLED
+    if (mb_console_event_check(MB_CMD_STOP, MB_PAR_INFO_TOUT) == MB_CMD_STOP) {
+        ESP_LOGD(TAG, "Destroy message matched, notifying to destroy instances.");
+        result = true;
+    }
+#else
+    // If console helper is not enabled, use standard input to read the message.
     char buffer[64] = {0};     //fixed size buffer to store the input from stdin
 
     ESP_LOGD(TAG, "Waiting for destroy message: \"%s\" (timeout: %lu ms)", message, timeout_ms);
@@ -184,10 +218,12 @@ bool test_common_wait_check_destroy_message(char *message, uint32_t timeout_ms)
 
     if (strcmp(buffer, message) == 0) {
         ESP_LOGD(TAG, "Destroy message matched, notifying to destroy instances.");
-        return true;
+        result = true;
+    } else {
+        ESP_LOGD(TAG, "Timeout waiting for destroy message.");
     }
-    ESP_LOGD(TAG, "Timeout waiting for destroy message.");
-    return false;
+#endif
+    return result;
 }
 
 void test_common_task_notify_done(TaskHandle_t task_handle)
@@ -332,6 +368,10 @@ void test_common_start()
     ESP_ERROR_CHECK( heap_trace_init_standalone(trace_record, NUM_RECORDS) );
 #endif
 
+#if CONFIG_MB_CONSOLE_HELPER_ENABLED
+    mb_console_init();
+#endif
+
     before_free_8bit = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     before_free_32bit = heap_caps_get_free_size(MALLOC_CAP_32BIT);
 
@@ -419,7 +459,19 @@ esp_err_t test_common_read_modbus_parameter(void *handle, uint16_t cid, uint16_t
     esp_err_t err = mbc_master_get_cid_info(handle, cid, &param_descriptor);
     if ((err != ESP_ERR_NOT_FOUND) && (param_descriptor != NULL)) {
         uint8_t type = 0;
-        err = mbc_master_get_parameter(handle, cid, (uint8_t *)par_data, &type);
+        if (param_descriptor->mb_slave_addr) {
+            err = mbc_master_get_parameter(handle, cid, (uint8_t *)par_data, &type);
+        } else {
+            // if the address is broadcast, try to read from first registered slave intentionally
+            void *pobj = test_task_find_object(false);
+            uint8_t uid = 0x01;
+            if (pobj) {
+                mbs_controller_iface_t *pctrl_obj = ((mbs_controller_iface_t *)pobj);
+                uid = pctrl_obj->opts.comm_opts.common_opts.uid;
+            }
+            ESP_LOGD(TAG, "Use slave object: %p, UID:%u", pobj, uid);
+            err = mbc_master_get_parameter_with(handle, cid, uid, (uint8_t *)par_data, &type);
+        }
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "%p, CHAR #%u %s (%s) value = (0x%04x) parameter read successful.",
                      handle,
@@ -492,6 +544,7 @@ static void test_master_task(void *arg)
     for (cycle_counter = 0; cycle_counter <= TEST_TASK_CYCLE_COUNTER; cycle_counter++) {
         switch (req_type) {
         case RT_HOLDING_RD:
+
             err = test_common_read_modbus_parameter(mbm_handle, CID_DEV_REG0, &holding_registers[CID_DEV_REG0]);
             CHECK_PAR_VALUE(CID_DEV_REG0, err, holding_registers[CID_DEV_REG0], TEST_REG_VAL1);
 
@@ -658,7 +711,7 @@ TaskHandle_t test_common_slave_serial_create(mb_communication_info_t *pconfig, u
 
     test_common_slave_setup_start(mbs_handle);
 
-    if (priority) {
+    if (!priority) {
         priority = TEST_TASK_PRIO_SLAVE;
     }
 
@@ -692,7 +745,7 @@ TaskHandle_t test_common_master_tcp_create(mb_communication_info_t *pconfig, uin
     TEST_ESP_OK(mbc_master_start(mbm_handle));
     ESP_LOGI(TAG, "%p, modbus master start...", mbm_handle) ;
 
-    if (priority) {
+    if (!priority) {
         priority = TEST_TASK_PRIO_MASTER;
     }
 

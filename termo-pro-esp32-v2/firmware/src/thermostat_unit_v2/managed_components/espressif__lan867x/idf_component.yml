@@ -5,10 +5,11 @@ dependencies:
 description: LAN867x Ethernet PHY Driver
 repository: git://github.com/espressif/esp-eth-drivers.git
 repository_info:
-  commit_sha: 73b2195a27b6e571b2949ae780aef5bdd266ee0b
+  commit_sha: 0f415048dcaf2d2403fb3fdfcf6b073272af7dcb
   path: lan867x
 targets:
 - esp32
 - esp32p4
+- esp32s31
 url: https://github.com/espressif/esp-eth-drivers/tree/master/lan867x
-version: 2.0.0
+version: 2.1.0

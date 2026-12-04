@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2016-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2016-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -116,6 +116,9 @@ static esp_err_t mbc_serial_master_delete(void *ctx)
     mbm_opts->task_handle = NULL;
     vEventGroupDelete(mbm_opts->event_group_handle);
     mbm_opts->event_group_handle = NULL;
+    if (xSemaphoreTake(mbm_opts->mbm_sema, pdMS_TO_TICKS(MB_MIN_RESP_DELAY_MS)) == pdTRUE) {
+        (void)xSemaphoreGive(mbm_opts->mbm_sema);
+    }
     vSemaphoreDelete(mbm_opts->mbm_sema);
     mbm_opts->mbm_sema = NULL;
     // delete mb_base instance and all its allocations
@@ -166,8 +169,18 @@ static esp_err_t mbc_serial_master_send_request(void *ctx, mb_param_request_t *r
         uint16_t mb_size = request->reg_size;
 
         // Set the buffer for callback function processing of received data
-        mbm_opts->reg_buffer_ptr = (uint8_t *)data_ptr;
         mbm_opts->reg_buffer_size = mb_size;
+        mbm_opts->reg_buffer_ptr = (uint8_t *)data_ptr;
+
+        // Extra write fields for command 23 (0x17) MB_FUNC_READWRITE_MULTIPLE_REGISTERS
+        uint16_t mb_wr_offset = 0;
+        uint16_t mb_wr_size = 0;
+
+        if (mb_command == MB_FUNC_READWRITE_MULTIPLE_REGISTERS) {
+            mb_wr_offset = request->wr_rd_multi_reg_func.wr_reg_start;
+            mb_wr_size = request->wr_rd_multi_reg_func.wr_reg_size;
+            mbm_opts->reg_buffer_size = (mb_size > mb_wr_size) ? mb_size : mb_wr_size;  // Workaround to have enough space in buffer for both read and write
+        }
 
         // Calls appropriate request function to send request and waits response
         switch (mb_command) {
@@ -230,7 +243,7 @@ static esp_err_t mbc_serial_master_send_request(void *ctx, mb_param_request_t *r
         case MB_FUNC_READWRITE_MULTIPLE_REGISTERS:
             mb_error = mbm_rq_rw_multi_holding_reg(mbm_controller_iface->mb_base, mb_slave_addr, mb_offset,
                                                    mb_size, (uint16_t *)data_ptr,
-                                                   mb_offset, mb_size, pdMS_TO_TICKS(MB_MAX_RESP_DELAY_MS));
+                                                   mb_wr_offset, mb_wr_size, pdMS_TO_TICKS(MB_MAX_RESP_DELAY_MS));
             break;
 #endif
 
@@ -301,10 +314,13 @@ static esp_err_t mbc_serial_master_set_request(void *ctx, uint16_t cid, mb_param
     const mb_parameter_descriptor_t *reg_ptr = mbm_opts->param_descriptor_table;
     reg_ptr += cid;
     if (reg_ptr->cid == cid) {
-        request->slave_addr = reg_ptr->mb_slave_addr;
-        request->reg_start = reg_ptr->mb_reg_start;
-        request->reg_size = reg_ptr->mb_size;
-        request->command = mbc_master_get_command(reg_ptr, mode);
+        // Assign the whole request so unused fields (FC 0x17 write range) are defined.
+        *request = (mb_param_request_t) {
+            .slave_addr = reg_ptr->mb_slave_addr,
+            .reg_start = reg_ptr->mb_reg_start,
+            .reg_size = reg_ptr->mb_size,
+            .command = mbc_master_get_command(reg_ptr, mode),
+        };
         MB_RETURN_ON_FALSE((request->command > 0), ESP_ERR_INVALID_ARG, TAG, "mb incorrect command or parameter type.");
         if (reg_data) {
             *reg_data = *reg_ptr; // Set the cid registered parameter data
@@ -321,7 +337,7 @@ static esp_err_t mbc_serial_master_get_parameter(void *ctx, uint16_t cid, uint8_
     MB_RETURN_ON_FALSE((value), ESP_ERR_INVALID_ARG, TAG, "value pointer is incorrect.");
     mbm_controller_iface_t *mbm_controller_iface = MB_MASTER_GET_IFACE(ctx);
     esp_err_t error = ESP_ERR_INVALID_RESPONSE;
-    mb_param_request_t request ;
+    mb_param_request_t request = { 0 };
     mb_parameter_descriptor_t reg_info = { 0 };
     uint8_t *data_ptr = NULL;
 
@@ -368,7 +384,7 @@ static esp_err_t mbc_serial_master_get_parameter_with(void *ctx, uint16_t cid, u
     MB_RETURN_ON_FALSE((type), ESP_ERR_INVALID_ARG, TAG, "type pointer is incorrect.");
     MB_RETURN_ON_FALSE((value_ptr), ESP_ERR_INVALID_ARG, TAG, "value pointer is incorrect.");
     esp_err_t error = ESP_ERR_INVALID_RESPONSE;
-    mb_param_request_t request;
+    mb_param_request_t request = { 0 };
     mb_parameter_descriptor_t reg_info = {0};
     uint8_t *data_ptr = NULL;
 
@@ -421,7 +437,7 @@ static esp_err_t mbc_serial_master_set_parameter(void *ctx, uint16_t cid, uint8_
     MB_RETURN_ON_FALSE((value), ESP_ERR_INVALID_ARG, TAG, "value pointer is incorrect.");
     MB_RETURN_ON_FALSE((type), ESP_ERR_INVALID_ARG, TAG, "type pointer is incorrect.");
     esp_err_t error = ESP_ERR_INVALID_RESPONSE;
-    mb_param_request_t request ;
+    mb_param_request_t request = { 0 };
     mb_parameter_descriptor_t reg_info = { 0 };
     uint8_t *data_ptr = NULL;
 
@@ -467,7 +483,7 @@ static esp_err_t mbc_serial_master_set_parameter_with(void *ctx, uint16_t cid, u
     MB_RETURN_ON_FALSE((value_ptr), ESP_ERR_INVALID_ARG, TAG, "value pointer is incorrect.");
     MB_RETURN_ON_FALSE((type), ESP_ERR_INVALID_ARG, TAG, "type pointer is incorrect.");
     esp_err_t error = ESP_ERR_INVALID_RESPONSE;
-    mb_param_request_t request;
+    mb_param_request_t request = { 0 };
     mb_parameter_descriptor_t reg_info = {0};
     uint8_t *data_ptr = NULL;
     error = mbc_serial_master_set_request(ctx, cid, MB_PARAM_WRITE, &request, &reg_info);
