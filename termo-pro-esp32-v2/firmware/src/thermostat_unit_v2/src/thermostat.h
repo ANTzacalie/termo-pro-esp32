@@ -26,12 +26,10 @@
 
 // project header
 #include "thermostat_var.h"
+#include "../../protocol.h"
+#include "../../pair_key.local.h"
 
 static const char* TAG_TH = "LOG[TH]";
-
-// 16-byte ESP-NOW Local Master Key. MUST be identical on both boards.
-/*!!! WARNING, THIS IS TO BE USED ONLY FOR TESTING, FOR DEPLOYEMENT ALWAYS GENERATE A NEW ONE !!!*/
-static const uint8_t ESP_NOW_LMK[16] = { 0xDE, 0x24, 0x64, 0x98, 0x81, 0x22, 0x9E, 0xC9, 0xC9, 0xAD, 0x66, 0x90, 0x04, 0x64, 0xE0, 0x48 };
 
 // ============================================================
 //  DHT11
@@ -55,7 +53,7 @@ static void ledc_backlight_init() {
     timer.duty_resolution = LEDC_RESOLUTION;
     timer.freq_hz         = LEDC_FREQ_HZ;
     timer.clk_cfg         = LEDC_AUTO_CLK;
-    ledc_timer_config(&timer);
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
 
     ledc_channel_config_t ch = {};
     ch.speed_mode = LEDC_SPEED_DISPLAY;
@@ -64,20 +62,7 @@ static void ledc_backlight_init() {
     ch.gpio_num   = PWM_PIN_DISPLAY;
     ch.duty       = 0;
     ch.hpoint     = 0;
-    ledc_channel_config(&ch);
-
-}
-
-static void lcd_row_sel(int select) {
-
-    lcd.setCursor(0 , select);
-
-}
-
-static void clear_char_pos(int col, int row) {
-
-    lcd.setCursor(col, row);
-    lcd.print(" ");
+    ESP_ERROR_CHECK(ledc_channel_config(&ch));
 
 }
 
@@ -96,13 +81,13 @@ static void adc_ldr_init() {
     adc_oneshot_unit_init_cfg_t init_cfg = {
         .unit_id = ADC_UNIT_1,
     };
-    adc_oneshot_new_unit(&init_cfg, &adc1_handle);
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_cfg, &adc1_handle));
 
     adc_oneshot_chan_cfg_t chan_cfg = {
         .atten = ADC_ATTEN_DB_12,
         .bitwidth = ADC_BITWIDTH_12,
     };
-    adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_6, &chan_cfg);
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_6, &chan_cfg));
 
 }
 
@@ -123,7 +108,7 @@ public:
         float h = dht.readHumidity();
         float t = dht.readTemperature();
 
-        if (isnan(h) || isnan(t)) {
+        if (!isfinite(h) || !isfinite(t) || h < 0 || h > 100 || t < 0 || t > 50) {
 
             ESP_LOGW(TAG_TH, "DHT11 read failed!");
             valid = false;
@@ -142,8 +127,9 @@ public:
     void readPhotoresistorValue() {
 
         int raw = 0;
-        adc_oneshot_read(adc1_handle, ADC_CHANNEL_6, &raw);
-        light = raw;
+        esp_err_t err = adc_oneshot_read(adc1_handle, ADC_CHANNEL_6, &raw);
+        if (err == ESP_OK) light = raw;
+        else ESP_LOGW(TAG_TH, "GPIO34 ADC: %s", esp_err_to_name(err));
 
     }
 
@@ -161,31 +147,6 @@ private:
 
 } sensor;
 
-
-// ERROR CODES  (shared between both units — keep in sync with
-// the matching enum in main.cpp on the Starting Unit
-typedef enum : uint8_t 
-{
-
-    UNIT_CK            = 0,
-    MANUAL_OVERRIDE    = 1,
-    // communication
-    ERR_LEN_INVALID    = 10,
-    ERR_DATA_INVALID   = 11,
-    // system
-    ERR_BROWNOUT       = 30,
-    ERR_REBOOTED       = 31,
-    ERR_WATCHDOG_RESET = 32
-
-} UNIT_P_ERR;
-
-// ============================================================
-//  ESP-NOW COMMUNICATION  (Thermostat Unit side)
-//
-//  Packet flow:
-//    TH  → SU : esp_data_send   { bool execute }
-//    SU  → TH : esp_data_err&sensors { UNIT_ERR, SENSOR_CK, EXT_TEMP_VAL }
-// ============================================================
 
 // ESP-NOW callbacks only enqueue events. Never delay or use LCD in the Wi-Fi task.
 class local {
@@ -224,18 +185,23 @@ public:
     void onReceiveFinal(const esp_now_recv_info_t* recv_info, const uint8_t* data, int len) {
 
         // memory check 
-        if (!events || !recv_info || !recv_info->src_addr || memcmp(recv_info->src_addr, receiverMAC, sizeof(receiverMAC)) != 0) {
+        if (!events || !recv_info || !recv_info->src_addr || memcmp(recv_info->src_addr, SU_MAC, sizeof(SU_MAC)) != 0) {
             return;
         }
 
         net_event event = {};
         event.type = RX_INVALID;
+        event.rssi = recv_info->rx_ctrl ? recv_info->rx_ctrl->rssi : 0;
 
         // size check 
         if (data && len == (int)sizeof(esp_data_err_sensor)) {
 
-            event.type = RX_STATUS;
             memcpy(&event.packet, data, sizeof(event.packet));
+            if (event.packet.RELAY_ON <= 1 && event.packet.MANUAL_ON <= 1 &&
+                (event.packet.SENSOR_CK == 0 || event.packet.SENSOR_CK == 1 ||
+                 event.packet.SENSOR_CK == 9)) {
+                event.type = RX_STATUS;
+            }
 
         }
 
@@ -262,10 +228,8 @@ public:
         last_command    = start;
         queued_command  = true;
 
-        if (!busy) {
-            retry_count = 0;
-            retry_after_ms = 0;
-        }
+        retry_count = 0;
+        retry_after_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
 
     }
 
@@ -279,7 +243,9 @@ public:
             switch (event.type) {
 
                 case RX_STATUS:
-                    failed_receive = 0;
+                    ESP_LOGI(TAG_TH, "SU GPIO7=%u manual=%u NTC=%u ext=%.1f RSSI=%d",
+                             event.packet.RELAY_ON, event.packet.MANUAL_ON,
+                             event.packet.SENSOR_CK, event.packet.EXT_TEMP_VAL, event.rssi);
                     status_received = true;
                     last_rx_ms = now;
                     relay_on = event.packet.RELAY_ON != 0;
@@ -291,11 +257,12 @@ public:
                         external_valid = true;
                     } else {
                         external_valid = false;
-                        if (event.packet.SENSOR_CK == 9) {
+                        if (event.packet.SENSOR_CK == 9 && !ntc_fault) {
                             show_error(7);
                         }
                     }
 
+                    ntc_fault = event.packet.SENSOR_CK == 9;
                     switch (event.packet.UNIT_ERR) {
 
                         case UNIT_CK:
@@ -320,20 +287,17 @@ public:
                     break;
 
                 case RX_INVALID:
-                    failed_receive++;
                     show_error(2);
                     break;
 
                 case TX_SUCCESS:
                     busy = false;
-                    counter = 0;
                     retry_count = 0;
                     // A new state may have been queued during the previous transmission.
                     break;
 
                 case TX_FAILED:
                     busy = false;
-                    counter++;
                     retry_count++;
 
                     if (retry_count <= 10) {
@@ -366,7 +330,7 @@ public:
         if (!busy && queued_command && (int32_t)(now - retry_after_ms) >= 0) {
 
             data_send_pkt.execute = desired_command;
-            esp_err_t result = esp_now_send(receiverMAC, (const uint8_t*)&data_send_pkt, sizeof(data_send_pkt));
+            esp_err_t result = esp_now_send(SU_MAC, (const uint8_t*)&data_send_pkt, sizeof(data_send_pkt));
 
             if (result == ESP_OK) {
                 busy = true;
@@ -388,7 +352,7 @@ public:
     bool connected() const {
 
         uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
-        return status_received && (uint32_t)(now - last_rx_ms) <= 35000;
+        return status_received && (uint32_t)(now - last_rx_ms) < LINK_TIMEOUT_MS;
 
     }
 
@@ -400,24 +364,6 @@ public:
 
 private:
 
-    // Outgoing: command to Starting_Unit
-    struct [[gnu::packed]] esp_data_send {
-        bool execute;
-    };
-
-    // Incoming: external temperature and relay state from Starting Unit
-    // Appended two status bytes; old 6-byte packet is intentionally incompatible.
-    struct [[gnu::packed]] esp_data_err_sensor {
-        uint8_t UNIT_ERR;
-        uint8_t SENSOR_CK;
-        float   EXT_TEMP_VAL;
-        uint8_t RELAY_ON;
-        uint8_t MANUAL_ON;
-    };
-
-    static_assert(sizeof(esp_data_send) == 1, "Unexpected command packet size");
-    static_assert(sizeof(esp_data_err_sensor) == 8, "Unexpected status packet size");
-
     enum event_type : uint8_t {
         RX_STATUS,
         RX_INVALID,
@@ -427,6 +373,7 @@ private:
 
     struct net_event {
         event_type type;
+        int8_t rssi;
         esp_data_err_sensor packet;
     };
 
@@ -444,6 +391,7 @@ private:
     bool busy            = false;
     bool status_received = false;
     bool external_valid  = false;
+    bool ntc_fault = false;
     bool relay_on        = false;
     bool remote_manual   = false;
     int retry_count      = 0;
@@ -453,17 +401,9 @@ private:
     uint32_t last_rx_ms      = 0;
     uint32_t error_started_ms= 0;
 
-} command_now;
+};
 
 static void wifi_espnow_init() {
-
-    // NVS storage check
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
-        ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
 
     // check for TCP/IP stack errors and init
     ESP_ERROR_CHECK(esp_netif_init());
@@ -477,6 +417,8 @@ static void wifi_espnow_init() {
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
 
     // ---- ESP-NOW ----
     if (esp_now_init() != ESP_OK) {
@@ -490,7 +432,7 @@ static void wifi_espnow_init() {
 
     // Peer setup, channel and enctyption[-- AES128 based --]
     esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, receiverMAC, 6);
+    memcpy(peer.peer_addr, SU_MAC, 6);
     peer.channel = 0;
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = true; // AES128 encrypt

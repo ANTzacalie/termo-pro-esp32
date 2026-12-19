@@ -9,15 +9,17 @@
  * GPIO1  → unconnected
  * GPIO2  → unconnected
  * GPIO3  → resistor → 12 mm LED-button (+)  [auxiliary, output only here]
+ * GPIO4  → manual switch to ground
  * GPIO5  → resistor → green LED
  * GPIO6  → resistor → red   LED
  * GPIO7  → resistor → PN2222A base  (relay switch)
  * 3.3 V  → NTC sensor VCC
  * 5 V    → board VIN
  */
-#include <atomic>
+#include "relay.h"
+#include "../../pair_key.local.h"
 #include <string.h>
-#include <string>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -37,9 +39,6 @@
 // ### TAG ####################################################################
 static const char* TAG = "LOG[SU]";
 
-// 16-byte ESP-NOW Local Master Key. MUST be identical on both boards.
-static const uint8_t ESP_NOW_LMK[16] = { 0xDE, 0x24, 0x64, 0x98, 0x81, 0x22, 0x9E, 0xC9, 0xC9, 0xAD, 0x66, 0x90, 0x04, 0x64, 0xE0, 0x48 };
-
 // ### PIN DEFINITIONS ########################################################
 static constexpr gpio_num_t PIN_TEMP_SENSE = GPIO_NUM_0;   // ADC input  (NTC);
 static constexpr gpio_num_t M_PIN_BTN_LED  = GPIO_NUM_3;   // manual_start_button LED control pin;
@@ -47,266 +46,120 @@ static constexpr gpio_num_t M_PIN_BTN      = GPIO_NUM_4;   // manual_start_butto
 static constexpr gpio_num_t PIN_LED_GREEN  = GPIO_NUM_5;   // ON LED;
 static constexpr gpio_num_t PIN_LED_RED    = GPIO_NUM_6;   // OFF LED;
 static constexpr gpio_num_t PIN_TRANSISTOR = GPIO_NUM_7;   // PN2222A base -> RELAY;
-std::atomic<int> sensor_ck = 0;
-std::atomic<float> sensor_temp = 0.0f;
 
-/* ***- ESP-NOW PEER  (replace with real MAC before flashing!) -** */
-static uint8_t receiver_mac[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-
-// ### ERROR CODES ############################################################
-typedef enum : uint8_t {
-
-    UNIT_CK            = 0,
-    MANUAL_OVERRIDE    = 1,
-    
-    // communication
-    ERR_LEN_INVALID    = 10,
-    ERR_DATA_INVALID   = 11,
-    // system
-    ERR_BROWNOUT       = 30,
-    ERR_REBOOTED       = 31,
-    ERR_WATCHDOG_RESET = 32
-
-} UNIT_P_ERR;
-
-// ### PAYLOAD STRUCTS ########################################################
-struct [[gnu::packed]] esp_data_receive {
-    bool execute;
-};
-
-struct [[gnu::packed]] esp_data_sensor {
-    uint8_t UNIT_ERR;
-    uint8_t SENSOR_CK;
-    float   EXT_TEMP_VAL;
-    uint8_t RELAY_ON;
-    uint8_t MANUAL_ON;
-};
-
-static_assert(sizeof(esp_data_receive) == 1, "Unexpected command packet size");
-static_assert(sizeof(esp_data_sensor) == 8, "Unexpected status packet size");
-
-// ### MODULE STATE ############################################################
-static std::atomic<bool> is_on      = false;
-static int           retry_counter  = 0;
-static uint8_t       last_error     = UNIT_CK;
-std::atomic<bool> manual_ovveride = false;
-
-// Short Wi-Fi callbacks enqueue events; a normal FreeRTOS task handles GPIO / retries.
+// Only link_worker owns the relay, manual state, heartbeat and status sender.
 enum su_event_type : uint8_t {
-    SU_COMMAND,
-    SU_RX_INVALID,
-    SU_TX_SUCCESS,
-    SU_TX_FAILURE
+    SU_COMMAND, SU_RX_INVALID, SU_TX_SUCCESS, SU_TX_FAILURE, SU_SAMPLE
 };
-
 struct su_event {
     su_event_type type;
-    bool boiler_command;
+    uint8_t value;
+    float temperature;
 };
-
 static QueueHandle_t su_event_queue = nullptr;
-static uint32_t error_retry_due_ms = 0;
-static bool error_retry_scheduled = false;
-static uint32_t last_thermostat_command_ms = 0;
-static bool thermostat_has_command = false;
 
-
-// DELAY
-void delay(int d) {
-    vTaskDelay(pdMS_TO_TICKS(d));
+static uint32_t time_ms() {
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
 }
 
-// ### GPIO HELPERS ############################################################
-static inline void set_load(bool on, int8_t arg)
-{
-
-    if(!manual_ovveride.load() && !arg) {
-
-        gpio_set_level(PIN_TRANSISTOR, on ? 1 : 0);
-        gpio_set_level(PIN_LED_GREEN,  on ? 1 : 0);
-        gpio_set_level(PIN_LED_RED,    on ? 0 : 1);
-        ESP_LOGI(TAG, "AUTO_START");
-
-    } else if(arg) {
-
-        gpio_set_level(PIN_TRANSISTOR, on ? 1 : 0);
-        gpio_set_level(PIN_LED_GREEN,  on ? 1 : 0);
-        gpio_set_level(PIN_LED_RED,    on ? 0 : 1);
-        ESP_LOGI(TAG, "MANUAL_START");
-
+static void on_receive(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+    if (!info || !info->src_addr || memcmp(info->src_addr, TH_MAC, sizeof(TH_MAC))) return;
+    su_event event = {SU_RX_INVALID, ERR_LEN_INVALID, 0};
+    if (data && len == sizeof(esp_data_send)) {
+        event = data[0] <= 1 ? su_event{SU_COMMAND, data[0], 0}
+                             : su_event{SU_RX_INVALID, ERR_DATA_INVALID, 0};
     }
-
+    xQueueSend(su_event_queue, &event, 0);
 }
 
-// ### 12mm_LED ############################################################
-static void aux_button_led_on()
-{
-
-    gpio_set_level(M_PIN_BTN_LED, 1);
-
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+static void on_sent(const esp_now_send_info_t*, esp_now_send_status_t status) {
+#else
+static void on_sent(const uint8_t*, esp_now_send_status_t status) {
+#endif
+    su_event event = {status == ESP_NOW_SEND_SUCCESS ? SU_TX_SUCCESS : SU_TX_FAILURE, 0, 0};
+    xQueueSend(su_event_queue, &event, 0);
 }
 
-static void aux_button_led_off()
-{
+static uint8_t report_boot_status();
 
-    gpio_set_level(M_PIN_BTN_LED, 0);
+static void link_worker(void*) {
+    Relay relay(time_ms());
+    esp_data_err_sensor packet = {};
+    uint8_t pending_error = report_boot_status();
+    bool pending = true, busy = false;
+    uint32_t sent_at = 0, due = time_ms();
+    int retries = 0;
 
-}
-
-// ### LOAD CONTROL ############################################################
-static void start()
-{
-    is_on.store(true);
-    set_load(true, 0);
-    ESP_LOGI(TAG, "LED_G_ON");
-}
-
-static void stop()
-{
-    is_on.store(false);
-    set_load(false, 0);
-    ESP_LOGI(TAG, "LED_G_OFF");
-}
-
-// ### ESP-NOW SEND ############################################################
-static void send(uint8_t error, uint8_t sensor_ck, float ext_temp)
-{
-    esp_data_sensor packet = {};
-    packet.UNIT_ERR = error;
-    packet.SENSOR_CK = sensor_ck;
-    packet.EXT_TEMP_VAL = ext_temp;
-    packet.RELAY_ON = gpio_get_level(PIN_TRANSISTOR) ? 1 : 0;
-    packet.MANUAL_ON = manual_ovveride.load() ? 1 : 0;
-
-    esp_err_t ret = esp_now_send(receiver_mac, (const uint8_t*)&packet, sizeof(packet));
-    if (ret != ESP_OK) {
-
-        ESP_LOGE(TAG, "esp_now_send failed: %s", esp_err_to_name(ret));
-
-    }
-
-}
-
-// ### ERROR HANDLER ###########################################################
-static void handle_error(uint8_t error)
-{
-
-    last_error = error;
-
-    if (retry_counter < 5) {
-
-        retry_counter++;
-        error_retry_due_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL) + 400;
-        error_retry_scheduled = true;
-
-    } else {
-        retry_counter = 0;
-        error_retry_scheduled = false;
-    }
-
-}
-
-// ### ESP-NOW CALLBACKS #######################################################
-// Callback work is limited to queueing. The Wi-Fi task must never sleep.
-
-// IDF 5.x receive callback signature
-static void on_receive(const esp_now_recv_info_t* recv_info, const uint8_t* data, int len)
-{
-
-    if (!su_event_queue || !recv_info || !recv_info->src_addr ||
-        memcmp(recv_info->src_addr, receiver_mac, sizeof(receiver_mac)) != 0) {
-        return;
-    }
-
-    su_event event = {};
-    event.type = SU_RX_INVALID;
-
-    if (data && len == (int)sizeof(esp_data_receive)) {
-        esp_data_receive pkt;
-        memcpy(&pkt, data, sizeof(pkt));
-        event.type = SU_COMMAND;
-        event.boiler_command = pkt.execute;
-    }
-
-    (void)xQueueSend(su_event_queue, &event, 0);
-
-}
-
-static void on_sent(const esp_now_send_info_t* send_info, esp_now_send_status_t status)
-{
-    (void)send_info;
-
-    if (!su_event_queue) {
-        return;
-    }
-
-    su_event event = {};
-    event.type = (status == ESP_NOW_SEND_SUCCESS) ? SU_TX_SUCCESS : SU_TX_FAILURE;
-    (void)xQueueSend(su_event_queue, &event, 0);
-
-}
-
-static void link_worker(void *p)
-{
-    (void)p;
-    su_event event = {};
-
-    while (true) {
-
-        if (xQueueReceive(su_event_queue, &event, pdMS_TO_TICKS(50)) == pdTRUE) {
-
+    for (;;) {
+        su_event event = {};
+        bool received = xQueueReceive(su_event_queue, &event, pdMS_TO_TICKS(20)) == pdTRUE;
+        const uint32_t now = time_ms();
+        bool changed_state = false;
+        if (received) {
             switch (event.type) {
-
                 case SU_COMMAND:
-                    last_thermostat_command_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
-                    thermostat_has_command = true;
-                    if (event.boiler_command) {
-                        start();
-                    } else {
-                        stop();
-                    }
-
-                    // Explicitly report ACTUAL relay and Starting Unit manual states.
-                    send(UNIT_CK, sensor_ck, sensor_temp);
+                    relay.request(event.value != 0, now);
+                    changed_state = true;
                     break;
-
                 case SU_RX_INVALID:
-                    handle_error(ERR_LEN_INVALID);
+                    pending_error = event.value;
+                    changed_state = true;
                     break;
-
+                case SU_SAMPLE:
+                    packet.SENSOR_CK = event.value;
+                    packet.EXT_TEMP_VAL = event.temperature;
+                    changed_state = true;
+                    break;
                 case SU_TX_SUCCESS:
-                    retry_counter = 0;
+                    busy = false;
+                    retries = 0;
+                    if (packet.UNIT_ERR == pending_error) pending_error = UNIT_CK;
                     break;
-
                 case SU_TX_FAILURE:
-                    handle_error(last_error);
+                    busy = false;
+                    if (!pending && retries++ < 5) {
+                        pending = true;
+                        due = now + 400;
+                    }
                     break;
-
             }
-
         }
 
-        uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
-
-        // Safety timeout: loss of controller communication turns automatic heat OFF.
-        // Local Starting Unit manual override still has priority.
-        if (thermostat_has_command && (uint32_t)(now - last_thermostat_command_ms) >= 35000) {
-            thermostat_has_command = false;
-            is_on.store(false);
-            set_load(false, 0);
-            send(UNIT_CK, sensor_ck, sensor_temp);
-            ESP_LOGW(TAG, "Thermostat heartbeat lost: automatic relay OFF");
+        if (relay.button(gpio_get_level(M_PIN_BTN) == 0, now)) changed_state = true;
+        if (relay.expire(now)) {
+            changed_state = true;
+            ESP_LOGW(TAG, "Heartbeat lost, automatic demand OFF");
         }
 
-        if (error_retry_scheduled && (int32_t)(now - error_retry_due_ms) >= 0) {
-
-            error_retry_scheduled = false;
-            send(last_error, sensor_ck, sensor_temp);
-
+        if (changed_state) {
+            const bool on = relay.output();
+            gpio_set_level(PIN_TRANSISTOR, on);
+            gpio_set_level(PIN_LED_GREEN, on);
+            gpio_set_level(PIN_LED_RED, !on);
+            gpio_set_level(M_PIN_BTN_LED, relay.manual);
+            pending = true;
+            retries = 0;
+            due = now;
         }
-
+        if (busy && now - sent_at >= 1500) {
+            busy = false;
+            if (retries++ < 5) pending = true;
+        }
+        if (!busy && pending && static_cast<int32_t>(now - due) >= 0) {
+            packet.UNIT_ERR = pending_error != UNIT_CK ? pending_error :
+                              static_cast<uint8_t>(relay.manual ? MANUAL_OVERRIDE : UNIT_CK);
+            packet.MANUAL_ON = relay.manual;
+            packet.RELAY_ON = gpio_get_level(PIN_TRANSISTOR);
+            ESP_LOGI(TAG, "request=%d GPIO7=%d manual=%d NTC=%d", relay.demand,
+                     packet.RELAY_ON, relay.manual, packet.SENSOR_CK);
+            esp_err_t err = esp_now_send(TH_MAC, reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+            busy = err == ESP_OK;
+            sent_at = now;
+            pending = !busy && retries++ < 5;
+            due = now + 400;
+        }
     }
-
 }
 
 // ### BOOT STATUS #############################################################
@@ -315,17 +168,17 @@ static uint8_t report_boot_status()
     switch (esp_reset_reason()) 
     {
         case ESP_RST_BROWNOUT:
-            return 30;
+            return ERR_BROWNOUT;
 
         case ESP_RST_WDT:
         case ESP_RST_TASK_WDT:
-            return 32;
+            return ERR_WATCHDOG_RESET;
 
         case ESP_RST_POWERON:
-            return 1;
+            return UNIT_CK;
 
         default:                
-            return 31;
+            return ERR_REBOOTED;
     }
 }
 
@@ -351,15 +204,15 @@ static void gpio_init_all()
 
     };
 
-    gpio_config(&out_cfg);
+    ESP_ERROR_CHECK(gpio_config(&out_cfg));
+    // GPIO readback is disabled in output-only mode.
+    ESP_ERROR_CHECK(gpio_set_direction(PIN_TRANSISTOR, GPIO_MODE_INPUT_OUTPUT));
+    gpio_set_level(M_PIN_BTN_LED, 0);
 
     // safe defaults
     gpio_set_level(PIN_TRANSISTOR, 0);
     gpio_set_level(PIN_LED_GREEN,  0);
     gpio_set_level(PIN_LED_RED,    1);   // RED on at rest (load off)
-
-    // GPIO0 is input-only on ESP32-C3; no config call needed —
-    // the pin floats as ADC1_CH0 / input; the external 10 k sets the bias.
 
 }
 
@@ -368,13 +221,7 @@ static void wifi_espnow_init()
 {
 
     // NVS required by Wi-Fi driver
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-
-        nvs_flash_erase();
-        nvs_flash_init();
-        
-    }
+    ESP_ERROR_CHECK(nvs_flash_init());
 
     // Minimal Wi-Fi init (ESP-NOW needs the radio)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -384,6 +231,10 @@ static void wifi_espnow_init()
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
+    // Limit C3 transmit power to 14 dBm (quarter-dBm units).
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(56));
 
     // ESP-NOW
     if (esp_now_init() != ESP_OK) {
@@ -397,52 +248,12 @@ static void wifi_espnow_init()
     ESP_ERROR_CHECK(esp_now_register_send_cb(on_sent));
 
     esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, receiver_mac, 6);
+    memcpy(peer.peer_addr, TH_MAC, 6);
     peer.channel = 0;
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = true; // AES128 encryption
     memcpy(peer.lmk, ESP_NOW_LMK, sizeof(peer.lmk));
     ESP_ERROR_CHECK(esp_now_add_peer(&peer));
-
-}
-
-void manual_start(void *p) {
-
-    (void)p;
-    bool previous_pressed = false;
-
-    while (true)
-    {
-
-        bool pressed = gpio_get_level(M_PIN_BTN) == 0;
-
-        // Edge detection prevents a long-held button from toggling repeatedly.
-        if (pressed && !previous_pressed) { // better than using more delays.....
-
-            if (!manual_ovveride.load()) {
-
-                manual_ovveride.store(true);
-                aux_button_led_on();
-                set_load(true, 1);
-                send(MANUAL_OVERRIDE, sensor_ck, sensor_temp);
-
-            } else {
-
-                manual_ovveride.store(false);
-                aux_button_led_off();
-
-                // Restore thermostat-requested relay state after manual override.
-                set_load(is_on.load(), 1);
-                send(UNIT_CK, sensor_ck, sensor_temp);
-
-            }
-
-        }
-
-        previous_pressed = pressed;
-        delay(50);
-
-    }
 
 }
 
@@ -502,7 +313,7 @@ void external_sensor(void *p)
         bool read_ok = true;
         bool saturated = false;
 
-        sensor_temp = NAN;
+        float sensor_temp = NAN;
 
         for (int i = 0; i < SAMPLES; ++i) { // dose the 32 samples
             int raw = 0;
@@ -527,7 +338,7 @@ void external_sensor(void *p)
             vTaskDelay(1);
         }
 
-        sensor_ck = 1;
+        uint8_t sensor_ck = 9;
 
         if (!read_ok) {
             // Sensor configured, failed reading: sends NAN to termostat
@@ -558,12 +369,14 @@ void external_sensor(void *p)
                     sensor_temp = NAN;
                     sensor_ck = 9;
                 } else {
-                    ESP_LOGI("EXT_SENSOR: ", "%.2f C", sensor_temp.load());
+                    sensor_ck = 1;
+                    ESP_LOGI("EXT_SENSOR", "%.2f C", sensor_temp);
                 }
             }
         }
 
-        send(0, sensor_ck, sensor_temp);
+        su_event sample = {SU_SAMPLE, sensor_ck, sensor_temp};
+        xQueueSend(su_event_queue, &sample, portMAX_DELAY);
         vTaskDelayUntil(&last_wake, period);
     }
 }
@@ -573,7 +386,6 @@ extern "C" void app_main()
 {
 
     gpio_init_all();
-    aux_button_led_off();       // latch auxiliary LED-button off;
 
     // wifi
     su_event_queue = xQueueCreate(16, sizeof(su_event));
@@ -582,24 +394,8 @@ extern "C" void app_main()
         esp_restart();
     }
     wifi_espnow_init();
-    xTaskCreatePinnedToCore(link_worker, "SU_LINK", 4096, NULL, 12, NULL, 0);
-
-    uint8_t boot_err = report_boot_status();
-    
-    if (boot_err != 1) {
-
-        ESP_LOGW(TAG, "Abnormal boot: error 0x%02X", boot_err);
-        handle_error(boot_err);
-
-    } else {
-
-        // send clean-boot ok to controller-esp
-        send(UNIT_CK, 0, 0);
-        
+    if (xTaskCreate(link_worker, "SU_LINK", 4096, nullptr, 12, nullptr) != pdPASS ||
+        xTaskCreate(external_sensor, "EXT_SENSOR", 4096, nullptr, 10, nullptr) != pdPASS) {
+        esp_restart();
     }
-    
-    delay(1000);
-    xTaskCreatePinnedToCore(manual_start, "M_PIN_BTN", 8192, NULL, 15, NULL, 0); // importance 15;
-    xTaskCreatePinnedToCore(external_sensor, "EXT_SENSOR",   4096, NULL, 10, NULL, 0); // importance 10;
-
 }
